@@ -9,21 +9,25 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -33,6 +37,7 @@ import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.material.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -42,8 +47,10 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 private const val PREFS_NAME = "tiwearos_prefs"
@@ -96,13 +103,22 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun VoiceAssistantScreen(serverUrl: String) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val listState = rememberScalingLazyListState()
 
     var state by remember { mutableStateOf(AppState.IDLE) }
     var resultText by remember { mutableStateOf("") }
+    var usedSearch by remember { mutableStateOf(false) }
+    var copiedJustNow by remember { mutableStateOf(false) }
+    var isSpeaking by remember { mutableStateOf(false) }
+
     var activeAudioRecord by remember { mutableStateOf<AudioRecord?>(null) }
     var audioDataStream by remember { mutableStateOf<ByteArrayOutputStream?>(null) }
+    var activeMediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+
+    var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
+    var ttsReady by remember { mutableStateOf(false) }
 
     var hasMicPermission by remember {
         mutableStateOf(
@@ -125,11 +141,151 @@ fun VoiceAssistantScreen(serverUrl: String) {
         }
     }
 
-    fun startRecording() {
+    fun stopSpeaking() {
+        ttsEngine?.stop()
+        try {
+            activeMediaPlayer?.let { mp ->
+                if (mp.isPlaying) mp.stop()
+                mp.release()
+            }
+        } catch (_: Exception) {
+        }
+        activeMediaPlayer = null
+        isSpeaking = false
+        if (state == AppState.RESULT || state == AppState.IDLE) {
+            setKeepScreenOn(false)
+        }
+    }
+
+    // Kella sisemise Google TTS mootori ettevalmistus
+    DisposableEffect(Unit) {
+        var createdTts: TextToSpeech? = null
+        createdTts = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                createdTts?.language = Locale("et", "EE")
+                createdTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        ContextCompat.getMainExecutor(context).execute {
+                            isSpeaking = true
+                            setKeepScreenOn(true)
+                        }
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        ContextCompat.getMainExecutor(context).execute {
+                            isSpeaking = false
+                            setKeepScreenOn(false)
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        ContextCompat.getMainExecutor(context).execute {
+                            isSpeaking = false
+                            setKeepScreenOn(false)
+                        }
+                    }
+                })
+                ttsReady = true
+            }
+        }
+        ttsEngine = createdTts
+
+        onDispose {
+            createdTts.stop()
+            createdTts.shutdown()
+            try {
+                activeMediaPlayer?.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun playTartuNlpSpeech(text: String) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val client = OkHttpClient.Builder()
+                    .connectTimeout(12, TimeUnit.SECONDS)
+                    .readTimeout(20, TimeUnit.SECONDS)
+                    .build()
+
+                val jsonBody = JSONObject().put("text", text).toString()
+                val req = Request.Builder()
+                    .url("$serverUrl/speak")
+                    .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                val resp = client.newCall(req).execute()
+                if (!resp.isSuccessful) return@launch
+                val wavBytes = resp.body?.bytes() ?: return@launch
+
+                val wavFile = File(context.cacheDir, "tts_reply.wav")
+                wavFile.writeBytes(wavBytes)
+
+                withContext(Dispatchers.Main) {
+                    stopSpeaking()
+                    isSpeaking = true
+                    setKeepScreenOn(true)
+                    val mp = MediaPlayer().apply {
+                        setDataSource(wavFile.absolutePath)
+                        setOnCompletionListener { player ->
+                            isSpeaking = false
+                            setKeepScreenOn(false)
+                            player.release()
+                            if (activeMediaPlayer == player) activeMediaPlayer = null
+                        }
+                        setOnErrorListener { player, _, _ ->
+                            isSpeaking = false
+                            setKeepScreenOn(false)
+                            player.release()
+                            if (activeMediaPlayer == player) activeMediaPlayer = null
+                            true
+                        }
+                        prepare()
+                        start()
+                    }
+                    activeMediaPlayer = mp
+                }
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main) {
+                    isSpeaking = false
+                    setKeepScreenOn(false)
+                }
+            }
+        }
+    }
+
+    fun speakIfEnabled(text: String, mode: String, speed: Float) {
+        if (text.isBlank() || mode == "off") {
+            setKeepScreenOn(false)
+            return
+        }
+        if (mode == "tartunlp") {
+            playTartuNlpSpeech(text)
+        } else if (mode == "watch" && ttsReady) {
+            ttsEngine?.setSpeechRate(speed.coerceIn(0.5f, 2.0f))
+            ttsEngine?.speak(
+                text,
+                TextToSpeech.QUEUE_FLUSH,
+                null,
+                "tiwearos_${System.currentTimeMillis()}"
+            )
+        } else {
+            setKeepScreenOn(false)
+        }
+    }
+
+    var resetNextTurn by remember { mutableStateOf(true) }
+
+    fun startRecording(resetTopic: Boolean) {
+        stopSpeaking()
         if (!hasMicPermission) {
             permLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
+
+        resetNextTurn = resetTopic
+        copiedJustNow = false
 
         try {
             val sampleRate = 16000
@@ -164,6 +320,7 @@ fun VoiceAssistantScreen(serverUrl: String) {
             }
         } catch (e: Exception) {
             resultText = "Mikrofoni viga: ${e.localizedMessage}"
+            usedSearch = false
             state = AppState.RESULT
             setKeepScreenOn(false)
         }
@@ -187,6 +344,7 @@ fun VoiceAssistantScreen(serverUrl: String) {
                 if (pcmBytes.isEmpty()) {
                     withContext(Dispatchers.Main) {
                         resultText = "Heli ei salvestunud."
+                        usedSearch = false
                         state = AppState.RESULT
                         setKeepScreenOn(false)
                     }
@@ -196,13 +354,14 @@ fun VoiceAssistantScreen(serverUrl: String) {
                 val wavBytes = addWavHeader(pcmBytes, 16000)
 
                 val client = OkHttpClient.Builder()
-                    .connectTimeout(12, TimeUnit.SECONDS)
-                    .readTimeout(25, TimeUnit.SECONDS)
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(35, TimeUnit.SECONDS)
                     .build()
 
                 val body = MultipartBody.Builder()
                     .setType(MultipartBody.FORM)
                     .addFormDataPart("audio", "audio.wav", wavBytes.toRequestBody("audio/wav".toMediaType()))
+                    .addFormDataPart("reset", if (resetNextTurn) "true" else "false")
                     .build()
 
                 val request = Request.Builder()
@@ -216,16 +375,26 @@ fun VoiceAssistantScreen(serverUrl: String) {
                 withContext(Dispatchers.Main) {
                     if (resp.isSuccessful) {
                         val json = JSONObject(responseBody)
-                        resultText = json.optString("reply", "Vastus puudub.")
+                        val reply = json.optString("reply", "Vastus puudub.")
+                        val ttsMode = json.optString("tts_mode", "watch")
+                        val ttsSpeed = json.optDouble("tts_speed", 1.0).toFloat()
+                        val searchFlag = json.optBoolean("used_search", false)
+
+                        resultText = reply
+                        usedSearch = searchFlag
+                        state = AppState.RESULT
+                        speakIfEnabled(reply, ttsMode, ttsSpeed)
                     } else {
                         resultText = "Serveri viga (${resp.code}):\n${responseBody.take(120)}"
+                        usedSearch = false
+                        state = AppState.RESULT
+                        setKeepScreenOn(false)
                     }
-                    state = AppState.RESULT
-                    setKeepScreenOn(false)
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     resultText = "Ühenduse viga:\n${e.localizedMessage ?: "timeout"}"
+                    usedSearch = false
                     state = AppState.RESULT
                     setKeepScreenOn(false)
                 }
@@ -233,49 +402,51 @@ fun VoiceAssistantScreen(serverUrl: String) {
         }
     }
 
+    LaunchedEffect(state, resultText) {
+        if (state == AppState.RESULT) {
+            listState.scrollToItem(0)
+        }
+    }
+
     Scaffold(
         timeText = { TimeText() },
-        positionIndicator = { PositionIndicator(scalingLazyListState = listState) }
+        positionIndicator = {
+            if (state == AppState.RESULT) {
+                PositionIndicator(scalingLazyListState = listState)
+            }
+        }
     ) {
-        ScalingLazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 28.dp, bottom = 28.dp, start = 12.dp, end = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            if (!hasMicPermission) {
-                item {
-                    Chip(
-                        onClick = { permLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-                        label = { Text("Luba mikrofon") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            } else {
-                when (state) {
-                    AppState.IDLE -> {
-                        item {
+        if (!hasMicPermission) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Chip(
+                    onClick = { permLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                    label = { Text("Luba mikrofon") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        } else if (state != AppState.RESULT) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    when (state) {
+                        AppState.IDLE -> {
                             Button(
-                                onClick = { startRecording() },
+                                onClick = { startRecording(resetTopic = true) },
                                 modifier = Modifier.size(76.dp),
-                                colors = ButtonDefaults.primaryButtonColors(backgroundColor = Color(0xFF1976D2))
+                                colors = ButtonDefaults.primaryButtonColors(backgroundColor = Color(0xFF1565C0))
                             ) {
                                 Text("Räägi", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             }
-                        }
-                        item {
                             Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Puuduta ja räägi",
-                                fontSize = 11.sp,
-                                color = Color(0xFFAAAAAA)
-                            )
+                            Text("Puuduta ja räägi", fontSize = 11.sp, color = Color(0xFFAAAAAA))
                         }
-                    }
 
-                    AppState.RECORDING -> {
-                        item {
+                        AppState.RECORDING -> {
                             Button(
                                 onClick = { stopRecordingAndSend() },
                                 modifier = Modifier.size(76.dp),
@@ -283,55 +454,102 @@ fun VoiceAssistantScreen(serverUrl: String) {
                             ) {
                                 Text("Lõpeta", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             }
-                        }
-                        item {
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Kuulan... Puuduta lõpetamiseks",
+                                text = if (resetNextTurn) "Kuulan (uus teema)..." else "Kuulan (jätkan teemat)...",
                                 fontSize = 11.sp,
                                 color = Color(0xFFFF8A80),
                                 textAlign = TextAlign.Center
                             )
                         }
-                    }
 
-                    AppState.THINKING -> {
-                        item {
+                        AppState.THINKING -> {
                             CircularProgressIndicator(modifier = Modifier.size(48.dp))
-                        }
-                        item {
                             Spacer(modifier = Modifier.height(10.dp))
                             Text("Gemini mõtleb...", fontSize = 12.sp, color = Color(0xFF81C784))
                         }
-                    }
 
-                    AppState.RESULT -> {
-                        item {
-                            Card(
-                                onClick = { state = AppState.IDLE },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    Text(
-                                        text = resultText,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = Color.White
-                                    )
-                                }
-                            }
-                        }
-                        item {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            CompactChip(
-                                onClick = {
-                                    state = AppState.IDLE
-                                    startRecording()
-                                },
-                                label = { Text("Uus küsimus") }
-                            )
-                        }
+                        else -> {}
                     }
+                }
+            }
+        } else {
+            ScalingLazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(top = 28.dp, bottom = 36.dp, start = 10.dp, end = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (isSpeaking) {
+                    item {
+                        CompactChip(
+                            onClick = { stopSpeaking() },
+                            label = { Text("Vaigista kõne", fontSize = 11.sp) },
+                            colors = ChipDefaults.primaryChipColors(backgroundColor = Color(0xFFE65100)),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                if (usedSearch) {
+                    item {
+                        Text(
+                            text = "Veebiotsing",
+                            fontSize = 10.sp,
+                            color = Color(0xFF64B5F6),
+                            modifier = Modifier.padding(horizontal = 6.dp)
+                        )
+                    }
+                }
+
+                item {
+                    Card(
+                        onClick = { stopSpeaking() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = resultText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White
+                        )
+                    }
+                }
+
+                item {
+                    Chip(
+                        onClick = { startRecording(resetTopic = false) },
+                        label = { Text("Jätka teemat") },
+                        colors = ChipDefaults.primaryChipColors(backgroundColor = Color(0xFF1565C0)),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                item {
+                    Chip(
+                        onClick = { startRecording(resetTopic = true) },
+                        label = { Text("Uus teema") },
+                        colors = ChipDefaults.secondaryChipColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                item {
+                    CompactChip(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(resultText))
+                            copiedJustNow = true
+                            scope.launch {
+                                delay(2000)
+                                copiedJustNow = false
+                            }
+                        },
+                        label = {
+                            Text(if (copiedJustNow) "Kopeeritud!" else "Kopeeri", fontSize = 11.sp)
+                        },
+                        colors = ChipDefaults.secondaryChipColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
         }
