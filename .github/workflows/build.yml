@@ -1,0 +1,30 @@
+name: Build Wear AI APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Seadista Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Seadista Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.14'
+
+      - name: Ehita kella APK
+        run: gradle assembleDebug
+
+      - name: Lae valmis APK üles
+        uses: actions/upload-artifact@v4
+        with:
+          name: ti-wearos-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
