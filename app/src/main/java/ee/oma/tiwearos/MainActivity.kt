@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
@@ -20,14 +21,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -37,7 +40,6 @@ import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
 import androidx.wear.compose.material.*
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -52,10 +54,11 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 private const val PREFS_NAME = "tiwearos_prefs"
 private const val KEY_SERVER_URL = "server_url"
-private const val DEFAULT_URL = "https://bills-diary-hearing-blogging.trycloudflare.com"
+private const val DEFAULT_URL = "http://163.192.206.65:8085"
 
 enum class AppState { IDLE, RECORDING, THINKING, RESULT }
 
@@ -103,15 +106,16 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun VoiceAssistantScreen(serverUrl: String) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val listState = rememberScalingLazyListState()
+    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val focusRequester = remember { FocusRequester() }
 
     var state by remember { mutableStateOf(AppState.IDLE) }
     var resultText by remember { mutableStateOf("") }
     var usedSearch by remember { mutableStateOf(false) }
-    var copiedJustNow by remember { mutableStateOf(false) }
     var isSpeaking by remember { mutableStateOf(false) }
+    var rotaryAccumulator by remember { mutableFloatStateOf(0f) }
 
     var activeAudioRecord by remember { mutableStateOf<AudioRecord?>(null) }
     var audioDataStream by remember { mutableStateOf<ByteArrayOutputStream?>(null) }
@@ -157,7 +161,6 @@ fun VoiceAssistantScreen(serverUrl: String) {
         }
     }
 
-    // Kella sisemise Google TTS mootori ettevalmistus
     DisposableEffect(Unit) {
         var createdTts: TextToSpeech? = null
         createdTts = TextToSpeech(context) { status ->
@@ -285,7 +288,6 @@ fun VoiceAssistantScreen(serverUrl: String) {
         }
 
         resetNextTurn = resetTopic
-        copiedJustNow = false
 
         try {
             val sampleRate = 16000
@@ -406,6 +408,10 @@ fun VoiceAssistantScreen(serverUrl: String) {
         if (state == AppState.RESULT) {
             listState.scrollToItem(0)
         }
+        try {
+            focusRequester.requestFocus()
+        } catch (_: Exception) {
+        }
     }
 
     Scaffold(
@@ -416,140 +422,164 @@ fun VoiceAssistantScreen(serverUrl: String) {
             }
         }
     ) {
-        if (!hasMicPermission) {
-            Box(
-                modifier = Modifier.fillMaxSize().padding(16.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Chip(
-                    onClick = { permLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-                    label = { Text("Luba mikrofon") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        } else if (state != AppState.RESULT) {
-            Box(
-                modifier = Modifier.fillMaxSize().padding(12.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    when (state) {
-                        AppState.IDLE -> {
-                            Button(
-                                onClick = { startRecording(resetTopic = true) },
-                                modifier = Modifier.size(76.dp),
-                                colors = ButtonDefaults.primaryButtonColors(backgroundColor = Color(0xFF1565C0))
-                            ) {
-                                Text("Räägi", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                            }
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text("Puuduta ja räägi", fontSize = 11.sp, color = Color(0xFFAAAAAA))
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .focusRequester(focusRequester)
+                .focusable()
+                .onRotaryScrollEvent { event ->
+                    if (isSpeaking) {
+                        rotaryAccumulator += event.verticalScrollPixels
+                        if (abs(rotaryAccumulator) > 30f) {
+                            val stream = AudioManager.STREAM_MUSIC
+                            // Päripäeva keeramine (pixels > 0) teeb valjemaks!
+                            val direction = if (rotaryAccumulator > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                            audioManager.adjustStreamVolume(stream, direction, AudioManager.FLAG_SHOW_UI)
+                            rotaryAccumulator = 0f
                         }
-
-                        AppState.RECORDING -> {
-                            Button(
-                                onClick = { stopRecordingAndSend() },
-                                modifier = Modifier.size(76.dp),
-                                colors = ButtonDefaults.primaryButtonColors(backgroundColor = Color(0xFFD32F2F))
-                            ) {
-                                Text("Lõpeta", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            }
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = if (resetNextTurn) "Kuulan (uus teema)..." else "Kuulan (jätkan teemat)...",
-                                fontSize = 11.sp,
-                                color = Color(0xFFFF8A80),
-                                textAlign = TextAlign.Center
-                            )
-                        }
-
-                        AppState.THINKING -> {
-                            CircularProgressIndicator(modifier = Modifier.size(48.dp))
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Text("Gemini mõtleb...", fontSize = 12.sp, color = Color(0xFF81C784))
-                        }
-
-                        else -> {}
+                        true
+                    } else {
+                        false
                     }
                 }
-            }
-        } else {
-            ScalingLazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 28.dp, bottom = 36.dp, start = 10.dp, end = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (isSpeaking) {
+        ) {
+            if (!hasMicPermission) {
+                Box(
+                    modifier = Modifier.fillMaxSize().padding(16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Chip(
+                        onClick = { permLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                        label = { Text("Luba mikrofon") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            } else if (state != AppState.RESULT) {
+                Box(
+                    modifier = Modifier.fillMaxSize().padding(12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        when (state) {
+                            AppState.IDLE -> {
+                                Button(
+                                    onClick = { startRecording(resetTopic = true) },
+                                    modifier = Modifier.size(76.dp),
+                                    colors = ButtonDefaults.primaryButtonColors(backgroundColor = Color(0xFF1565C0))
+                                ) {
+                                    Text("Räägi", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text("Puuduta ja räägi", fontSize = 11.sp, color = Color(0xFFAAAAAA))
+                            }
+
+                            AppState.RECORDING -> {
+                                Button(
+                                    onClick = { stopRecordingAndSend() },
+                                    modifier = Modifier.size(76.dp),
+                                    colors = ButtonDefaults.primaryButtonColors(backgroundColor = Color(0xFFD32F2F))
+                                ) {
+                                    Text("Lõpeta", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = if (resetNextTurn) "Kuulan (uus teema)..." else "Kuulan (jätkan teemat)...",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFFFF8A80),
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+
+                            AppState.THINKING -> {
+                                CircularProgressIndicator(modifier = Modifier.size(48.dp))
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text("Gemini mõtleb...", fontSize = 12.sp, color = Color(0xFF81C784))
+                            }
+
+                            else -> {}
+                        }
+                    }
+                }
+            } else {
+                ScalingLazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 28.dp, bottom = 36.dp, start = 10.dp, end = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isSpeaking) {
+                        item {
+                            CompactChip(
+                                onClick = { stopSpeaking() },
+                                label = { Text("Vaigista kõne", fontSize = 11.sp) },
+                                colors = ChipDefaults.primaryChipColors(backgroundColor = Color(0xFFE65100)),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+
+                    if (usedSearch) {
+                        item {
+                            Text(
+                                text = "Veebiotsing",
+                                fontSize = 10.sp,
+                                color = Color(0xFF64B5F6),
+                                modifier = Modifier.padding(horizontal = 6.dp)
+                            )
+                        }
+                    }
+
                     item {
-                        CompactChip(
+                        Card(
                             onClick = { stopSpeaking() },
-                            label = { Text("Vaigista kõne", fontSize = 11.sp) },
-                            colors = ChipDefaults.primaryChipColors(backgroundColor = Color(0xFFE65100)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = resultText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White
+                            )
+                        }
+                    }
+
+                    item {
+                        Chip(
+                            onClick = { startRecording(resetTopic = false) },
+                            label = { Text("Jätka teemat") },
+                            colors = ChipDefaults.primaryChipColors(backgroundColor = Color(0xFF1565C0)),
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
-                }
 
-                if (usedSearch) {
                     item {
-                        Text(
-                            text = "Veebiotsing",
-                            fontSize = 10.sp,
-                            color = Color(0xFF64B5F6),
-                            modifier = Modifier.padding(horizontal = 6.dp)
+                        Chip(
+                            onClick = { startRecording(resetTopic = true) },
+                            label = { Text("Uus teema") },
+                            colors = ChipDefaults.secondaryChipColors(),
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
-                }
 
-                item {
-                    Card(
-                        onClick = { stopSpeaking() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = resultText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = Color.White
+                    item {
+                        CompactChip(
+                            onClick = {
+                                val sendIntent = Intent().apply {
+                                    action = Intent.ACTION_SEND
+                                    putExtra(Intent.EXTRA_TEXT, resultText)
+                                    type = "text/plain"
+                                }
+                                val shareIntent = Intent.createChooser(sendIntent, "Jaga vastust")
+                                try {
+                                    context.startActivity(shareIntent)
+                                } catch (_: Exception) {
+                                }
+                            },
+                            label = { Text("Jaga...", fontSize = 11.sp) },
+                            colors = ChipDefaults.secondaryChipColors(),
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
-                }
-
-                item {
-                    Chip(
-                        onClick = { startRecording(resetTopic = false) },
-                        label = { Text("Jätka teemat") },
-                        colors = ChipDefaults.primaryChipColors(backgroundColor = Color(0xFF1565C0)),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                item {
-                    Chip(
-                        onClick = { startRecording(resetTopic = true) },
-                        label = { Text("Uus teema") },
-                        colors = ChipDefaults.secondaryChipColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                item {
-                    CompactChip(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(resultText))
-                            copiedJustNow = true
-                            scope.launch {
-                                delay(2000)
-                                copiedJustNow = false
-                            }
-                        },
-                        label = {
-                            Text(if (copiedJustNow) "Kopeeritud!" else "Kopeeri", fontSize = 11.sp)
-                        },
-                        colors = ChipDefaults.secondaryChipColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
             }
         }
